@@ -509,7 +509,7 @@ final class Commander: ObservableObject {
             }
             return
         }
-        let trash = FTSettings.shared.useTrash && !permanent
+        let trash = FTSettings.shared.useTrash && !permanent && !UserTrash.isInside(tab.dir)   // v Koši = trvale
         if FTSettings.shared.confirmDelete || !trash {
             let a = NSAlert()
             a.alertStyle = trash ? .warning : .critical
@@ -606,6 +606,7 @@ final class Commander: ObservableObject {
         if op.total > 0, errs.isEmpty { op.done = op.total }
         if refresh { left.tab.refresh(); right.tab.refresh() }
         SidebarModel.shared.reloadVolumes()                       // volné místo po kopírování / mazání
+        SidebarModel.shared.refreshTrash()
         if !errs.isEmpty {
             alert("\(op.title) – \(errs.count) \(errs.count == 1 ? "chyba" : "chyb")", errs.prefix(15).joined(separator: "\n"))
         }

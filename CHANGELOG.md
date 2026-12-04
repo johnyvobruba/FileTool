@@ -3,6 +3,15 @@
 Dvoupanelový správce souborů pro macOS ve stylu Total Commanderu, vzhledem i barevnými profily jako SSHTool.
 Sekce `## x.y.z` se automaticky použije jako poznámky k vydání na GitHubu.
 
+## 1.1.0
+
+- **Koš v bočním panelu** (pod Oblíbenými) s počtem položek:
+  - kliknutí otevře Koš v panelu – soubory jde prohlížet, kopírovat zpět (F5) nebo přesouvat (F6),
+  - F8 v Koši maže **trvale** (po potvrzení),
+  - pravé tlačítko: otevřít v druhém panelu, zobrazit ve Finderu, **Vysypat Koš…** (s potvrzením),
+  - soubory přetažené na Koš se do něj přesunou.
+  Obsah Koše jde číst jen s Plným přístupem k disku – bez něj FileTool nabídne nastavení přístupu nebo otevření ve Finderu (vysypání pak proběhne přes Finder).
+
 ## 1.0.2
 
 - aaaaaa

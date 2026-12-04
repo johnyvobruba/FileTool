@@ -20,6 +20,15 @@ final class SidebarModel: ObservableObject {
     @Published private(set) var volumes: [SidebarVolume] = []
     @Published private(set) var favorites: [URL] = []
     @Published var ejecting: URL?
+    /// Počet položek v Koši (nil = bez Plného přístupu k disku nejde zjistit).
+    @Published private(set) var trashCount: Int?
+
+    func refreshTrash() {
+        Task.detached(priority: .utility) {
+            let n = UserTrash.items()?.count
+            await MainActor.run { if SidebarModel.shared.trashCount != n { SidebarModel.shared.trashCount = n } }
+        }
+    }
     /// Sbalené složky serverů (cesta skupiny, např. „Zákazník A/Praha“).
     @Published private(set) var collapsed: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "sidebarCollapsed") ?? [])
 
@@ -40,6 +49,11 @@ final class SidebarModel: ObservableObject {
                 + [URL(fileURLWithPath: "/Applications", isDirectory: true)]
         }
         reloadVolumes()
+        refreshTrash()
+        // Koš se mění i mimo FileTool (Finder, jiné aplikace) → jednou za 10 s počet položek
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
+            MainActor.assumeIsolated { SidebarModel.shared.refreshTrash() }
+        }
         let nc = NSWorkspace.shared.notificationCenter
         for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
             nc.addObserver(forName: n, object: nil, queue: .main) { _ in
@@ -157,6 +171,7 @@ struct SidebarView: View {
                             Button("Odebrat z Oblíbených") { model.removeFavorite(u) }
                         }
                 }
+                trashRow
                 if !remotes.configs.isEmpty {
                     header("Servery")
                     ForEach(ServerTree.rows(remotes.configs, collapsed: model.collapsed)) { r in
@@ -204,6 +219,34 @@ struct SidebarView: View {
             return true
         }
         .onAppear { model.reloadVolumes() }
+    }
+
+    /// Koš: kliknutí = otevřít v panelu, pustit soubory = přesunout do Koše, pravé tlačítko = vysypat.
+    private var trashRow: some View {
+        let n = model.trashCount
+        return row(symbol: (n ?? 0) > 0 ? "trash.fill" : "trash", title: "Koš",
+                   detail: n.map { $0 == 0 ? "prázdný" : "\($0)" }, current: UserTrash.isInside(tab.dir) && tab.remote == nil && tab.archive == nil) {
+            commander.openTrash()
+        }
+        .tip(n == nil ? "Koš – pro zobrazení obsahu je potřeba Plný přístup k disku" : "Koš · \(n!) položek · přetáhni sem soubory pro smazání")
+        .contextMenu {
+            Button("Otevřít") { commander.openTrash() }
+            Button("Otevřít v druhém panelu") { commander.openTrash(inOther: true) }
+            Button("Zobrazit ve Finderu") { NSWorkspace.shared.open(UserTrash.url) }
+            Divider()
+            Button("Vysypat Koš…") { commander.emptyTrash() }.disabled(n == 0)
+        }
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            let box = Box<[URL]>([]), group = DispatchGroup()
+            for p in providers {
+                group.enter()
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    if let url { DispatchQueue.main.async { box.value.append(url); group.leave() } } else { group.leave() }
+                }
+            }
+            group.notify(queue: .main) { MainActor.assumeIsolated { Commander.shared.moveToTrash(box.value) } }
+            return true
+        }
     }
 
     private func addCurrent() {
