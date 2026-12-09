@@ -179,8 +179,9 @@ final class PackDialog: NSObject {
         o.format = fmt.titleOfSelectedItem ?? "zip"
         var n = name.stringValue.trimmingCharacters(in: .whitespaces)
         if n.lowercased().hasSuffix("." + o.format) { n = String(n.dropLast(o.format.count + 1)) }   // přípona napsaná ručně
-        guard !n.isEmpty, !n.contains("/"), !n.hasPrefix(".") else {
-            return .failure(Problem(title: "Neplatný název", text: "Zadej název archivu bez lomítka a bez tečky na začátku."))
+        guard !n.isEmpty, !n.contains("/"), !n.hasPrefix("."), !n.hasPrefix("-"),
+              !n.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+            return .failure(Problem(title: "Neplatný název", text: "Zadej název archivu bez lomítka, bez řídicích znaků a bez tečky nebo pomlčky na začátku."))
         }
         let dirPath = (dest.stringValue.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
         var isDir: ObjCBool = false

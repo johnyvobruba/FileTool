@@ -331,7 +331,8 @@ enum ArchiveIO {
             let tl = opt == "bzip2" ? max(1, lv) : lv
             r = run("/usr/bin/tar", ["-c", flag, "--options", "\(opt):compression-level=\(tl)", "-f", out.path] + items, cwd: dir, cancel: cancel)
             if r.0 == 0, !cancel.value, let v = o.volume {
-                let s = run("/usr/bin/split", ["-b", v, out.lastPathComponent, out.lastPathComponent + "."], cwd: out.deletingLastPathComponent(), cancel: cancel)
+                // absolutní cesty: název souboru se nemůže vyložit jako volba split
+                let s = run("/usr/bin/split", ["-b", v, out.path, out.path + "."], cwd: out.deletingLastPathComponent(), cancel: cancel)
                 if s.0 == 0 { try? FileManager.default.removeItem(at: out) } else { r = s }
             }
         }

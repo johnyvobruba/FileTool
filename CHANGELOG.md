@@ -3,6 +3,10 @@
 Dvoupanelový správce souborů pro macOS ve stylu Total Commanderu, vzhledem i barevnými profily jako SSHTool.
 Sekce `## x.y.z` se automaticky použije jako poznámky k vydání na GitHubu.
 
+## 1.1.1
+
+- bezpečnostní oprava LOW severity 
+
 ## 1.1.0
 
 - **Koš v bočním panelu** (pod Oblíbenými) s počtem položek:
