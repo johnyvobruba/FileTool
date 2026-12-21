@@ -56,7 +56,7 @@ enum RemoteBackend {
         if stdin != nil { p.standardInput = inp } else { p.standardInput = FileHandle.nullDevice }
         do { try p.run() } catch { return (255, "", "Nelze spustit \(exe)") }
         pid?.value = p.processIdentifier
-        if let stdin { inp.fileHandleForWriting.write(Data(stdin.utf8)); try? inp.fileHandleForWriting.close() }
+        if let stdin { try? inp.fileHandleForWriting.write(contentsOf: Data(stdin.utf8)); try? inp.fileHandleForWriting.close() }
         let errBox = Box<Data>(Data())
         let g = DispatchGroup(); g.enter()
         DispatchQueue.global().async { errBox.value = err.fileHandleForReading.readDataToEndOfFile(); g.leave() }

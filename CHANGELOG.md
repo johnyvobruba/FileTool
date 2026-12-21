@@ -3,6 +3,31 @@
 Dvoupanelový správce souborů pro macOS ve stylu Total Commanderu, vzhledem i barevnými profily jako SSHTool.
 Sekce `## x.y.z` se automaticky použije jako poznámky k vydání na GitHubu.
 
+## 1.2.0
+
+**Důležitá oprava – ztráta dat při kopírování a přesunu**
+- Přepsání existujícího souboru (F5, F6, Synchronizace složek) se dřív neprovedlo a chyba se nezobrazila. Přesun na jiný disk pak smazal zdroj, i když v cíli zůstal starý soubor.
+- Nově: každý soubor se kopíruje bokem a na místo se dá až celý, chyby se vypíší po jednotlivých souborech a zdroj se při přesunu smaže jen tehdy, když se vše zkopírovalo. Plný cílový disk operaci zastaví.
+- Složky se opravdu sloučí (dřív vzniklo `název/název`), i při přenosu na server a zpět.
+- Dva stejnojmenné soubory z různých složek (výsledky hledání) se navzájem nepřepíšou. Bez potvrzení se nepřepíše nic.
+- Přesun ze serveru smaže na serveru jen to, co se opravdu stáhlo (symbolické odkazy a neúplné soubory zůstanou).
+
+**Archivy**
+- Rozbalení nikdy nenahradí složku souborem stejného názvu. Na přepsání existujících souborů se vždy zeptá.
+- Karanténa staženého archivu přejde na všechny rozbalené soubory, a jen na ně.
+- Balení: starý archiv jde do Koše až po úspěšném zabalení. Cizí soubory s podobným názvem (`zaloha.zip.sh`) se nemažou. Z výsledků hledání se balí správné soubory. Části taru mají příponu `.aaa`, `.aab`…
+- Upozornění na podezřelou velikost (zip bomba) a na málo místa na disku.
+
+**Synchronizace složek**
+- Porovnává i obsah balíčků (`.app`, `.pages`). Nečitelné soubory hlásí jako neporovnané. Když část zdroje nejde přečíst, zrcadlení nic nemaže. Maska a volba Podsložky platí i pro celé složky.
+
+**Bezpečnost a ostatní**
+- Přihlášená SSH spojení se ukončí spolu s aplikací. Uložené heslo se použije jen na výzvu se jménem cílového serveru.
+- Spustitelné soubory ze serveru nebo z archivu se otevřou až po potvrzení.
+- Seznam serverů je v souboru jen pro uživatele (`~/Library/Application Support/FileTool/servers.json`), převede se sám.
+- Ukončení během běžící operace se zeptá. Při zobrazeném hesle je klávesnice chráněná (Secure Event Input).
+- Oprava: přejmenování jen velikosti písmen, „Zpět“ po prohození názvů, rok u souborů na serveru v lednu, možný pád při náhlém konci `ssh` / `curl`.
+
 ## 1.1.1
 
 - bezpečnostní oprava LOW severity 

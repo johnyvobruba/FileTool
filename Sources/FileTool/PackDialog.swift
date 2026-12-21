@@ -141,7 +141,7 @@ final class PackDialog: NSObject {
         var t: [String] = []
         if tar {
             t.append("tar neumí heslo.")
-            if split.indexOfSelectedItem > 0 { t.append("Části vzniknou příkazem split (název.\(f).aa, .ab…); spojení: cat název.\(f).* > název.\(f).") }
+            if split.indexOfSelectedItem > 0 { t.append("Části vzniknou příkazem split (název.\(f).aaa, .aab…); spojení: cat název.\(f).* > název.\(f).") }
         } else if f == "zip" && !has7z {
             t.append("Bez 7-Zip: macOS zip, šifrování jen ZipCrypto (slabé). Pro AES-256: brew install sevenzip.")
             if split.indexOfSelectedItem > 0 { t.append("Části: název.z01, .z02… + název.zip (všechny musí být pohromadě).") }

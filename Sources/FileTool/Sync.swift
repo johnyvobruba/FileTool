@@ -15,6 +15,7 @@ struct SyncRow: Identifiable {
     var right: (size: Int64, date: Date)?
     var action: SyncAction
     var differs: Bool              // obsahově / podle data se liší
+    var unreadable = false         // nešlo porovnat (chyba čtení, soubor × složka) – samo se nikdy nekopíruje ani nemaže
 }
 
 enum SyncDirection: String, CaseIterable, Identifiable {
@@ -36,6 +37,8 @@ final class SyncModel: ObservableObject {
     @Published var mask = "*"
     @Published var running = false
     @Published var status = ""
+    /// Složky a soubory, které při porovnání nešly přečíst. Dokud nějaké jsou, zrcadlení nic nemaže.
+    @Published private(set) var readErrors: [String] = []
     private var cancel = Box(false)
 
     init(left: URL, right: URL) { leftDir = left; rightDir = right }
@@ -48,76 +51,95 @@ final class SyncModel: ObservableObject {
 
     // MARK: Porovnání
 
-    nonisolated static func scan(_ root: URL, sub: Bool, masks: [String], cancel: Box<Bool>) -> [String: (Int64, Date, Bool)] {
+    nonisolated static func scan(_ root: URL, sub: Bool, masks: [String], cancel: Box<Bool>, errors: Box<[String]>) -> [String: (Int64, Date, Bool)] {
         var out: [String: (Int64, Date, Bool)] = [:]
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .isSymbolicLinkKey]
-        let opts: FileManager.DirectoryEnumerationOptions = sub ? [.skipsPackageDescendants] : [.skipsSubdirectoryDescendants]
-        let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: opts, errorHandler: { _, _ in true })
-        let base = root.standardizedFileURL.path
+        let opts: FileManager.DirectoryEnumerationOptions = sub ? [] : [.skipsSubdirectoryDescendants]      // i obsah balíčků (.app, .pages…)
+        let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: opts, errorHandler: { u, e in
+            errors.value = errors.value + ["\(u.path): \(e.localizedDescription)"]; return true
+        })
+        if e == nil { errors.value = errors.value + [root.path] }
+        let base = root.standardizedFileURL.path == "/" ? "" : root.standardizedFileURL.path
         while let u = e?.nextObject() as? URL {
             if cancel.value { break }
             let name = u.lastPathComponent
+            if name.hasPrefix(".ft-copy-") { continue }                   // nedokončená kopie
             if name == ".DS_Store" { continue }
-            guard let v = try? u.resourceValues(forKeys: Set(keys)), v.isSymbolicLink != true else { continue }
+            guard let v = try? u.resourceValues(forKeys: Set(keys)) else { errors.value = errors.value + [u.path]; continue }
+            if v.isSymbolicLink == true { continue }
             let rel = String(u.standardizedFileURL.path.dropFirst(base.count + 1))
             let isDir = v.isDirectory == true
+            // bez podsložek nebo s maskou se celé složky nepřenáší (šly by i soubory, které masce neodpovídají)
+            if isDir, !sub || !masks.isEmpty { continue }
             if !isDir, !masks.isEmpty, !masks.contains(where: { fnmatch($0, name, FNM_CASEFOLD) == 0 }) { continue }
             out[rel] = (isDir ? 0 : Int64(v.fileSize ?? 0), v.contentModificationDate ?? .distantPast, isDir)
         }
+        // odpojený disk: výpis skončí bez chyby, ale kořen už neexistuje
+        var isRootDir: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: root.path, isDirectory: &isRootDir) || !isRootDir.boolValue { errors.value = errors.value + [root.path + ": složka není dostupná"] }
         return out
     }
 
     func compare() {
         cancel.value = true
         let c = Box(false); cancel = c
-        running = true; status = "Porovnávám…"; rows = []
+        running = true; status = "Porovnávám…"; rows = []; readErrors = []
         let l = leftDir, r = rightDir, sub = subdirs, content = byContent, noDate = ignoreDate
         let masks = mask.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && $0 != "*" && $0 != "*.*" }
         Task.detached(priority: .userInitiated) {
-            let a = SyncModel.scan(l, sub: sub, masks: masks, cancel: c)
-            let b = SyncModel.scan(r, sub: sub, masks: masks, cancel: c)
+            let errors = Box<[String]>([])
+            let a = SyncModel.scan(l, sub: sub, masks: masks, cancel: c, errors: errors)
+            let b = SyncModel.scan(r, sub: sub, masks: masks, cancel: c, errors: errors)
             var out: [SyncRow] = []
             var checked = 0
             for rel in Set(a.keys).union(b.keys).sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
                 if c.value { break }
                 let x = a[rel], y = b[rel]
                 let isDir = (x?.2 ?? y?.2) ?? false
-                if isDir, x != nil, y != nil { continue }                         // složka na obou stranách – řeší se obsah
-                var differs = true
-                if let x, let y, !isDir {
+                let clash = x != nil && y != nil && x!.2 != y!.2                  // na jedné straně soubor, na druhé složka
+                if isDir, x != nil, y != nil, !clash { continue }                         // složka na obou stranách – řeší se obsah
+                var differs = true, unreadable = clash
+                if let x, let y, !isDir, !clash {
                     let sameSize = x.0 == y.0
                     let sameDate = noDate || abs(x.1.timeIntervalSince(y.1)) < 2          // FAT/SMB mají přesnost 2 s
                     if content, sameSize {
                         checked += 1
                         if checked % 20 == 0 { let k = checked; await MainActor.run { if self.cancel === c { self.status = "Porovnávám obsah… \(k)" } } }
-                        differs = CleanFS.hash(l.appendingPathComponent(rel)) != CleanFS.hash(r.appendingPathComponent(rel))
+                        let hl = CleanFS.hash(l.appendingPathComponent(rel)), hr = CleanFS.hash(r.appendingPathComponent(rel))
+                        if hl == nil || hr == nil { unreadable = true } else { differs = hl != hr }
                     } else {
                         differs = !(sameSize && sameDate)
                     }
                 }
                 out.append(SyncRow(rel: rel, isDir: isDir,
                                    left: x.map { ($0.0, $0.1) }, right: y.map { ($0.0, $0.1) },
-                                   action: .skip, differs: differs))
+                                   action: .skip, differs: differs, unreadable: unreadable))
             }
             // složka jen na jedné straně: obsah se přenese s ní → vnořené řádky skrýt
-            let onlyDirs = out.filter { $0.isDir && ($0.left == nil || $0.right == nil) }.map { $0.rel + "/" }
+            let onlyDirs = out.filter { ($0.isDir && ($0.left == nil || $0.right == nil)) || ($0.left != nil && $0.right != nil && $0.unreadable) }.map { $0.rel + "/" }
             out.removeAll { r in onlyDirs.contains { r.rel.hasPrefix($0) } }
-            let result = out
+            let result = out, failed = errors.value
             await MainActor.run {
                 guard self.cancel === c else { return }
+                self.readErrors = failed
                 self.rows = result
                 self.assignActions()
                 self.running = false
                 let k = self.counts
                 self.status = c.value ? "Zrušeno" : "Rozdílů: \(k.r + k.l + k.del) (→ \(k.r), ← \(k.l)" + (k.del > 0 ? ", smazat \(k.del)" : "") + ")"
+                let bad = result.filter(\.unreadable).count
+                if bad > 0 { self.status += " · nešlo porovnat: \(bad) (přeskočí se)" }
+                if !failed.isEmpty { self.status += " · ⚠︎ nepřečteno: \(failed.count) – zrcadlení nic nemaže" }
             }
         }
     }
 
     /// Výchozí akce podle směru: novější přepíše starší, chybějící se doplní, „Zrcadlit“ maže navíc v cíli.
     func assignActions() {
+        let mirror = self.mirror && readErrors.isEmpty          // neúplný výpis zdroje by vypadal jako smazané soubory
         for i in rows.indices {
             let r = rows[i]
+            if r.unreadable { rows[i].action = .skip; continue }
             var a: SyncAction = .skip
             switch (r.left, r.right) {
             case (_?, nil):
@@ -141,7 +163,7 @@ final class SyncModel: ObservableObject {
 
     /// Klik na akci: → / ← / přeskočit (u položky jen na jedné straně i smazat).
     func cycle(_ id: UUID) {
-        guard let i = rows.firstIndex(where: { $0.id == id }), rows[i].action != .equal else { return }
+        guard let i = rows.firstIndex(where: { $0.id == id }), rows[i].action != .equal, !rows[i].unreadable else { return }
         let r = rows[i]
         var options: [SyncAction] = [.skip]
         if r.left != nil { options.append(.toRight) }
@@ -175,6 +197,7 @@ final class SyncModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             var errs: [String] = []
             let fm = FileManager.default
+            var done: Int64 = 0
             for (rel, act) in jobs {
                 if cancel.value { break }
                 switch act {
@@ -182,9 +205,15 @@ final class SyncModel: ObservableObject {
                     let src = (act == .toRight ? l : r).appendingPathComponent(rel)
                     let dstDir = (act == .toRight ? r : l).appendingPathComponent(rel).deletingLastPathComponent()
                     try? fm.createDirectory(at: dstDir, withIntermediateDirectories: true)
-                    errs += FileOps.transfer([src], to: dstDir, move: false, conflict: .overwrite, cancel: cancel, progress: progress)
+                    errs += FileOps.transfer([src], to: dstDir, move: false, conflict: .overwrite, cancel: cancel, progress: progress, startAt: done)
+                    done = progress.value.done
                 case .deleteLeft, .deleteRight:
                     let u = (act == .deleteLeft ? l : r).appendingPathComponent(rel)
+                    let source = act == .deleteLeft ? r : l
+                    // těsně před smazáním znovu ověřit, že zdroj je dostupný a položka v něm opravdu není
+                    guard FileOps.info(source.path, follow: true) != nil, FileOps.info(source.appendingPathComponent(rel).path) == nil else {
+                        errs.append("\(rel): nesmazáno – zdrojová složka není dostupná, nebo položka v ní mezitím přibyla"); continue
+                    }
                     do { try fm.trashItem(at: u, resultingItemURL: nil) } catch let err { errs.append("\(rel): \(err.localizedDescription)") }
                 default: break
                 }

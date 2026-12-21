@@ -57,7 +57,13 @@ enum PtyRunner {
 enum SevenZip {
     static var path: String? {
         ["/opt/homebrew/bin/7zz", "/usr/local/bin/7zz", "/opt/homebrew/bin/7z", "/usr/local/bin/7z"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
+            .first { FileManager.default.isExecutableFile(atPath: $0) && trusted($0) }
+    }
+
+    /// Dostává hesla k archivům → spustit jen program, který patří rootovi nebo tomuto uživateli a nikdo jiný do něj nesmí zapisovat.
+    private static func trusted(_ path: String) -> Bool {
+        guard let s = FileOps.info(path, follow: true) else { return false }
+        return (s.st_uid == 0 || s.st_uid == getuid()) && s.st_mode & (S_IWGRP | S_IWOTH) == 0
     }
 }
 

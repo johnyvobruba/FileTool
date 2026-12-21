@@ -4,12 +4,19 @@ import SwiftUI
 // Pole pro heslo s „okem“: heslo je ve výchozím stavu skryté, kliknutím na oko se zobrazí jako text
 // (a zpět). Po zavření dialogu se pole zahodí, takže příště začíná znovu skryté.
 
+/// Ochrana zobrazeného hesla pro SwiftUI (viz SecureInput.swift).
+struct SecureInputActive: NSViewRepresentable {
+    func makeNSView(context: Context) -> SecureInputGuard { SecureInputGuard() }
+    func updateNSView(_ v: SecureInputGuard, context: Context) {}
+}
+
 /// AppKit – pro dialogy NSAlert. `partner` = navázané pole (Heslo znovu), oko přepíná obě najednou.
 @MainActor
 final class RevealPasswordField: NSView {
     let secure = NSSecureTextField()
     let plain = NSTextField()
     private let eye = NSButton()
+    private let secureInput = SecureInputGuard()
     private(set) var shown = false
     weak var partner: RevealPasswordField?
     /// Volá se při změně textu (např. kontrola shody hesel).
@@ -87,6 +94,7 @@ final class RevealPasswordField: NSView {
         shown = s
         secure.stringValue = v; plain.stringValue = v
         plain.isHidden = !s; secure.isHidden = s
+        if s { addSubview(secureInput) } else { secureInput.removeFromSuperview() }
         updateEye()
         if editing {
             window?.makeFirstResponder(field)
@@ -118,6 +126,7 @@ struct RevealSecureField: View {
         HStack(spacing: 4) {
             if m.shown {
                 TextField(title, text: $text).disableAutocorrection(true)
+                    .background(SecureInputActive().frame(width: 0, height: 0))
             } else {
                 SecureField(title, text: $text)
             }

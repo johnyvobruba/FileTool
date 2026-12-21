@@ -30,7 +30,7 @@ enum AskPass {
         if p.contains("password") || p.contains("passphrase") {
             let target = (env["FILETOOL_TARGET"] ?? "").lowercased()
             let asked = promptHost(prompt)?.lowercased()
-            let ownHost = asked == nil || asked == target
+            let ownHost = asked != nil && asked == target      // výzva bez názvu serveru = nevíme, čí je → ruční zadání
             let id = env["FILETOOL_ASKPASS_ID"] ?? ""
             // uložené heslo jen pro cílový server a jen na první výzvu (špatné heslo → ruční zadání)
             if !id.isEmpty, ownHost, p.contains("password"), !retried(id), let pw = RemoteKeychain.get(id) {
@@ -53,10 +53,15 @@ enum AskPass {
 
     /// Druhá výzva v rámci stejného ssh = uložené heslo nesedí. Značka v proměnné rodiče nejde, proto soubor podle PID ssh.
     private static func retried(_ id: String) -> Bool {
-        let mark = FileManager.default.temporaryDirectory.appendingPathComponent("filetool-askpass-\(getppid())")
+        let mark = markURL(getppid())
         if FileManager.default.fileExists(atPath: mark.path) { return true }
         FileManager.default.createFile(atPath: mark.path, contents: nil, attributes: [.posixPermissions: 0o600])
         return false
+    }
+
+    /// Značka „uložené heslo už bylo použité“ pro jeden proces ssh. Maže ji RemoteSession.
+    static func markURL(_ pid: pid_t) -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("filetool-askpass-\(pid)")
     }
 
     private static func ask(title: String, text: String, secure: Bool, save: Bool) -> (value: String, save: Bool)? {

@@ -117,5 +117,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ n: Notification) { MainActor.assumeIsolated { Commander.shared.save() } }
+    /// Běžící kopírování / balení / přenos: nejdřív se zeptat, pak ho řádně zrušit (uklidí nedokončený soubor).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let answer: Int = MainActor.assumeIsolated {
+            let busy = Commander.shared.ops.filter { !$0.finished }
+            guard !busy.isEmpty else { return 0 }
+            let a = NSAlert()
+            a.alertStyle = .warning
+            a.messageText = busy.count == 1 ? "Probíhá operace „\(busy[0].title)“" : "Probíhá \(busy.count) operací"
+            a.informativeText = "Ukončením se přeruší. Co už je hotové, zůstane; při přesunu zůstanou zdroje na místě."
+            a.addButton(withTitle: "Nechat dokončit"); a.addButton(withTitle: "Přerušit a ukončit")
+            guard a.runModal() == .alertSecondButtonReturn else { return 1 }
+            Commander.shared.quitting = true
+            busy.forEach { $0.cancel.value = true }
+            Self.waitAndQuit(until: Date().addingTimeInterval(10))
+            return 2
+        }
+        return answer == 0 ? .terminateNow : answer == 1 ? .terminateCancel : .terminateLater
+    }
+
+    @MainActor private static func waitAndQuit(until deadline: Date) {
+        if Date() > deadline || Commander.shared.ops.allSatisfy(\.finished) { NSApp.reply(toApplicationShouldTerminate: true); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { MainActor.assumeIsolated { waitAndQuit(until: deadline) } }
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        MainActor.assumeIsolated {
+            Commander.shared.save()
+            RemoteSession.closeAll()                     // přihlášené ssh nesmí po ukončení běžet dál
+        }
+    }
 }

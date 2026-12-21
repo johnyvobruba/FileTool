@@ -32,7 +32,9 @@ enum HashAlgo: String, CaseIterable, Identifiable {
         var done: Int64 = 0
         while true {
             if cancel.value { return nil }
-            guard let d = try? fh.read(upToCount: 1 << 20), !d.isEmpty else { break }
+            let d: Data?
+            do { d = try fh.read(upToCount: 1 << 20) } catch { return nil }     // chyba čtení ≠ konec souboru
+            guard let d, !d.isEmpty else { break }
             h.update(data: d)
             done += Int64(d.count)
             progress(done)

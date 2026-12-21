@@ -11,4 +11,7 @@ if let out = ProcessInfo.processInfo.environment["FILETOOL_RENDER_ICON"] {
     exit(ok ? 0 : 1)
 }
 
+// Zápis do roury, kterou druhá strana zavřela (ssh / curl skončil dřív), nesmí aplikaci shodit (SIGPIPE).
+signal(SIGPIPE, SIG_IGN)
+
 FileToolApp.main()

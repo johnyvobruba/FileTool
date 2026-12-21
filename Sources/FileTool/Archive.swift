@@ -171,18 +171,41 @@ enum ArchiveIO {
 
     /// Rozbalí položky `paths` (a vše pod nimi; nil = celý archiv) do `dest`.
     /// Cesta v cíli = vnitřní cesta bez prefixu `stripPrefix` (aktuální složka v archivu).
-    static func extract(_ file: URL, paths: [String]?, stripPrefix: String, to dest: URL, passphrase: String?,
-                        cancel: Box<Bool>, progress: Box<(done: Int64, current: String)>) throws -> [String] {
+    /// overwrite = existující SOUBOR nahradit (až hotovou kopií); existující složka se souborem nikdy nenahradí.
+    /// `created` = vše, co rozbalení vytvořilo (pro karanténu); přetrvá i mezi pokusy s heslem.
+    static func extract(_ file: URL, paths: [String]?, stripPrefix: String, to dest: URL, passphrase: String?, overwrite: Bool,
+                        created: Box<[String]>, cancel: Box<Bool>, progress: Box<(done: Int64, current: String)>) throws -> [String] {
         let a = try open(file, passphrase: passphrase)
         defer { archive_read_free(a) }
         let fm = FileManager.default
+        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
         let destRoot = dest.standardizedFileURL.path
+        let packed = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        var mine = Set(created.value)
+        defer { created.value = Array(mine) }
         var skipped: [String] = []
-        var done: Int64 = 0
+        var done: Int64 = 0, nextSpaceCheck: Int64 = 0
+        var approvedLarge = false
         var entry: OpaquePointer?
         let rawSingle = file.deletingPathExtension().lastPathComponent
         var buf = [UInt8](repeating: 0, count: 1 << 18)
         let prefix = stripPrefix.isEmpty ? "" : stripPrefix + "/"
+
+        /// Vytvoří chybějící složky pod cílem. false = v cestě je soubor nebo odkaz (ten by vedl mimo cíl).
+        func makeDirs(_ rel: String) -> Bool {
+            var p = destRoot == "/" ? "" : destRoot
+            for comp in rel.split(separator: "/") {
+                p += "/" + comp
+                if let s = FileOps.info(p) {
+                    guard (s.st_mode & S_IFMT) == S_IFDIR else { return false }
+                } else {
+                    guard mkdir(p, 0o755) == 0 else { return false }
+                    mine.insert(p)
+                }
+            }
+            return true
+        }
+
         while true {
             if cancel.value { throw ArchiveError.cancelled }
             let r = archive_read_next_header(a, &entry)
@@ -195,9 +218,10 @@ enum ArchiveIO {
             if let paths, !paths.contains(where: { p == $0 || p.hasPrefix($0 + "/") }) { archive_read_data_skip(a); continue }
             guard p.hasPrefix(prefix) || prefix.isEmpty else { archive_read_data_skip(a); continue }
             let rel = String(p.dropFirst(prefix.count))
-            let target = dest.appendingPathComponent(rel)
+            guard !rel.isEmpty else { archive_read_data_skip(a); continue }
+            let target = (destRoot == "/" ? "" : destRoot) + "/" + rel       // rel prošlo clean(): bez „..“ a „.“
             // zip-slip: výsledná cesta musí zůstat v cílové složce
-            guard target.standardizedFileURL.path.hasPrefix(destRoot + "/") else {
+            guard target.hasPrefix(destRoot == "/" ? "/" : destRoot + "/") else {
                 skipped.append("\(p) (mimo cílovou složku)"); archive_read_data_skip(a); continue
             }
             let type = archive_entry_filetype(e) & S_IFMT
@@ -206,28 +230,55 @@ enum ArchiveIO {
             }
             let isDir = type == S_IFDIR || raw.hasSuffix("/")
             if isDir {
-                try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+                if !makeDirs(rel) { skipped.append("\(p) (v cíli je soubor nebo odkaz stejného názvu)") }
                 archive_read_data_skip(a); continue
             }
             if type != S_IFREG && type != 0 { skipped.append("\(p) (speciální soubor)"); archive_read_data_skip(a); continue }
-            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
-            guard fm.createFile(atPath: target.path, contents: nil, attributes: [.posixPermissions: 0o600]),
-                  let h = try? FileHandle(forWritingTo: target) else { skipped.append("\(p) (nelze zapsat)"); archive_read_data_skip(a); continue }
+            guard makeDirs((rel as NSString).deletingLastPathComponent) else {
+                skipped.append("\(p) (složku nelze vytvořit – v cíli je soubor nebo odkaz stejného názvu)"); archive_read_data_skip(a); continue
+            }
+            let existing = FileOps.info(target)
+            if let x = existing {
+                if (x.st_mode & S_IFMT) == S_IFDIR {
+                    skipped.append("\(p) (v cíli je složka stejného názvu – ponechána)"); archive_read_data_skip(a); continue
+                }
+                guard overwrite || mine.contains(target) else {
+                    skipped.append("\(p) (v cíli už existuje)"); archive_read_data_skip(a); continue
+                }
+            }
+            // nejdřív do dočasného souboru; na místo se dá až celý
+            let tmp = (target as NSString).deletingLastPathComponent + "/.ft-extract-" + String(UUID().uuidString.prefix(12))
+            guard fm.createFile(atPath: tmp, contents: nil, attributes: [.posixPermissions: 0o600]),
+                  let h = FileHandle(forWritingAtPath: tmp) else { skipped.append("\(p) (nelze zapsat)"); archive_read_data_skip(a); continue }
             progress.value = (done, (p as NSString).lastPathComponent)
             var failed: String?
             while true {
-                if cancel.value { try? h.close(); try? fm.removeItem(at: target); throw ArchiveError.cancelled }
+                if cancel.value { try? h.close(); unlink(tmp); throw ArchiveError.cancelled }
                 let n = buf.withUnsafeMutableBytes { archive_read_data(a, $0.baseAddress, $0.count) }
                 if n == 0 { break }
                 if n < 0 { failed = archive_error_string(a).map { String(cString: $0) } ?? "chyba dat"; break }
-                h.write(Data(buf[0..<n]))
+                do { try h.write(contentsOf: Data(buf[0..<Int(n)])) } catch {
+                    try? h.close(); unlink(tmp)
+                    throw ArchiveError.tool("Zápis selhal (\((p as NSString).lastPathComponent)): \(error.localizedDescription)")
+                }
                 done += Int64(n)
                 progress.value = (done, (p as NSString).lastPathComponent)
+                // ochrana proti „zip bombě“ a zaplnění disku
+                if done >= nextSpaceCheck {
+                    nextSpaceCheck = done + 64 * 1_048_576
+                    if let free = freeSpace(destRoot), free < 300 * 1_048_576 {
+                        try? h.close(); unlink(tmp)
+                        throw ArchiveError.tool("Na cílovém disku zbývá méně než 300 MB – rozbalování zastaveno.")
+                    }
+                    if !approvedLarge, done > 1_073_741_824, packed > 0, done / packed > 200 {
+                        guard askLarge(file, packed: packed, done: done) else { try? h.close(); unlink(tmp); throw ArchiveError.cancelled }
+                        approvedLarge = true
+                    }
+                }
             }
             try? h.close()
             if let failed {
-                try? fm.removeItem(at: target)
+                unlink(tmp)
                 let low = failed.lowercased()
                 if low.contains("passphrase") || low.contains("password") || low.contains("decrypt") { throw ArchiveError.password }
                 skipped.append("\(p) (\(failed))")
@@ -237,9 +288,30 @@ enum ArchiveIO {
             let perm = Int(archive_entry_perm(e)) & 0o777
             try? fm.setAttributes([.posixPermissions: perm == 0 ? 0o644 : perm,
                                    .modificationDate: Date(timeIntervalSince1970: TimeInterval(archive_entry_mtime(e)))],
-                                  ofItemAtPath: target.path)
+                                  ofItemAtPath: tmp)
+            let pe = FileOps.place(tmp, target, replace: existing != nil)
+            guard pe == 0 else { unlink(tmp); skipped.append("\(p) (\(FileOps.message(pe)))"); continue }
+            mine.insert(target)
         }
         return skipped
+    }
+
+    private static func freeSpace(_ path: String) -> Int64? {
+        ((try? FileManager.default.attributesOfFileSystem(forPath: path))?[.systemFreeSize] as? NSNumber)?.int64Value
+    }
+
+    /// Nezvykle vysoký poměr komprese (přes 200 : 1) – pokračovat jen se souhlasem. Volá se z pracovního vlákna.
+    private static func askLarge(_ file: URL, packed: Int64, done: Int64) -> Bool {
+        DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                let a = NSAlert()
+                a.alertStyle = .warning
+                a.messageText = "Archiv „\(file.lastPathComponent)“ se rozbaluje do nezvyklé velikosti"
+                a.informativeText = "Archiv má \(Fmt.bytes(packed)), rozbaleno je už \(Fmt.bytes(done)). Může jít o tzv. zip bombu, která má zaplnit disk."
+                a.addButton(withTitle: "Zastavit"); a.addButton(withTitle: "Pokračovat")
+                return a.runModal() == .alertSecondButtonReturn
+            }
+        }
     }
 
     // MARK: Zápis (nástroje macOS)
@@ -332,12 +404,12 @@ enum ArchiveIO {
             r = run("/usr/bin/tar", ["-c", flag, "--options", "\(opt):compression-level=\(tl)", "-f", out.path] + items, cwd: dir, cancel: cancel)
             if r.0 == 0, !cancel.value, let v = o.volume {
                 // absolutní cesty: název souboru se nemůže vyložit jako volba split
-                let s = run("/usr/bin/split", ["-b", v, out.path, out.path + "."], cwd: out.deletingLastPathComponent(), cancel: cancel)
+                let s = run("/usr/bin/split", ["-a", "3", "-b", v, out.path, out.path + "."], cwd: out.deletingLastPathComponent(), cancel: cancel)
                 if s.0 == 0 { try? FileManager.default.removeItem(at: out) } else { r = s }
             }
         }
         let made = FileManager.default.fileExists(atPath: out.path) || FileManager.default.fileExists(atPath: out.path + ".001")
-            || FileManager.default.fileExists(atPath: out.path + ".aa")
+            || FileManager.default.fileExists(atPath: out.path + ".aaa")
         if cancel.value { for u in parts(of: out) { try? FileManager.default.removeItem(at: u) }; throw ArchiveError.cancelled }
         guard r.0 == 0, made else {
             for u in parts(of: out) { try? FileManager.default.removeItem(at: u) }
@@ -345,19 +417,54 @@ enum ArchiveIO {
         }
     }
 
-    /// Archiv a všechny jeho části: název.zip, název.zip.001…, název.z01…, název.tar.gz.aa…
-    static func parts(of out: URL) -> [URL] {
-        let dir = out.deletingLastPathComponent(), n = out.lastPathComponent
-        let base = (n as NSString).deletingPathExtension
-        let list = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        return list.filter { f in
-            if f == n { return true }
-            if f.hasPrefix(n + "."), let s = f.split(separator: ".").last {
-                return (s.count == 3 && s.allSatisfy(\.isNumber)) || (s.count == 2 && s.allSatisfy(\.isLowercase))
+    /// Zabalí do pracovní složky vedle cíle a teprve hotový archiv dá na místo. Starý archiv jde do Koše až po úspěchu,
+    /// při chybě nebo zrušení zůstane beze změny.
+    static func packSafely(_ out: URL, from dir: URL, names: [String], o: PackOptions, replacing old: [URL], cancel: Box<Bool>) throws {
+        let fm = FileManager.default
+        let destDir = out.deletingLastPathComponent()
+        let stage = destDir.appendingPathComponent(".ft-pack-" + String(UUID().uuidString.prefix(12)), isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var keepStage = false
+        defer { if !keepStage { try? fm.removeItem(at: stage) } }
+        try pack(stage.appendingPathComponent(out.lastPathComponent), from: dir, names: names, o: o, cancel: cancel)
+        if cancel.value { throw ArchiveError.cancelled }
+        for u in old where FileOps.info(u.path) != nil {
+            do { try fm.trashItem(at: u, resultingItemURL: nil) }
+            catch { try fm.removeItem(at: u) }                       // síťový disk bez Koše – přepsání uživatel potvrdil
+        }
+        for n in try fm.contentsOfDirectory(atPath: stage.path).sorted() {
+            let e = FileOps.place(stage.path + "/" + n, destDir.appendingPathComponent(n).path, replace: false)
+            guard e == 0 else {
+                keepStage = true
+                throw ArchiveError.tool("Archiv je hotový, ale „\(n)“ nejde dát na místo: \(FileOps.message(e)). Zůstal ve skryté složce \(stage.path).")
             }
-            if f.hasPrefix(base + ".z"), f.count == base.count + 4, f.suffix(2).allSatisfy(\.isNumber) { return true }
-            return false
-        }.map { dir.appendingPathComponent($0) }
+        }
+    }
+
+    /// Archiv a jeho části v nepřerušené řadě: název.zip, název.zip.001…, název.z01…, název.tar.gz.aaa… (starší .aa…).
+    /// Cizí soubory s podobným názvem (název.zip.sh, název.tar.gz.sig) mezi části nepatří.
+    static func parts(of out: URL) -> [URL] {
+        func exists(_ p: String) -> Bool { FileOps.info(p) != nil }
+        func series(_ name: (Int) -> String?) -> [String] {
+            var r: [String] = [], i = 0
+            while let p = name(i), exists(p) { r.append(p); i += 1 }
+            return r
+        }
+        func letters(_ i: Int, _ width: Int) -> String? {
+            var n = i, s = ""
+            for _ in 0..<width { s = String(UnicodeScalar(UInt8(97 + n % 26))) + s; n /= 26 }
+            return n == 0 ? s : nil
+        }
+        let base = out.deletingPathExtension().path
+        var r = exists(out.path) ? [out.path] : []
+        if out.lastPathComponent.contains(".tar.") {
+            r += series { i in letters(i, 3).map { out.path + "." + $0 } }
+            r += series { i in letters(i, 2).map { out.path + "." + $0 } }
+        } else {
+            r += series { i in out.path + String(format: ".%03d", i + 1) }
+            if out.pathExtension.lowercased() == "zip" { r += series { i in base + String(format: ".z%02d", i + 1) } }
+        }
+        return r.map { URL(fileURLWithPath: $0) }
     }
 
     /// Přidá soubory do ZIP na vnitřní cestu `inner` (přes dočasnou složku se stejnou strukturou), pak ověří ZIP.
@@ -414,14 +521,12 @@ enum ArchiveIO {
     static func cleanupViewCopies() { try? FileManager.default.removeItem(at: viewRoot) }
 
     /// Atribut karantény archivu se přenese na rozbalené soubory (Gatekeeper je pak zkontroluje).
-    static func inheritQuarantine(from archive: URL, to root: URL) {
+    static func inheritQuarantine(from archive: URL, created paths: [String]) {
         let attr = "com.apple.quarantine"
         let len = getxattr(archive.path, attr, nil, 0, 0, 0)
         guard len > 0 else { return }
         var value = [UInt8](repeating: 0, count: len)
         guard getxattr(archive.path, attr, &value, len, 0, 0) == len else { return }
-        var paths = [root.path]
-        if let e = FileManager.default.enumerator(atPath: root.path) { for case let r as String in e { paths.append(root.path + "/" + r) } }
         for p in paths { _ = setxattr(p, attr, value, len, 0, XATTR_NOFOLLOW) }
     }
 }

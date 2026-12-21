@@ -70,7 +70,7 @@ extension Commander {
     }
 
     func openFromRemote(_ t: PanelTab, _ items: [FileItem]) {
-        downloadToTemp(t, items) { urls in for u in urls { NSWorkspace.shared.open(u) } }
+        downloadToTemp(t, items) { urls in for u in urls { SafeOpen.open(u) } }
     }
 
     /// F4 na serveru: stáhnout, otevřít v editoru a po uložení nabídnout nahrání zpět.
@@ -137,11 +137,13 @@ extension Commander {
         start(op)
         Task {
             let steps: [(String, [String])] = todo.map { i in (i.name, [(i.isDir ? "get -r -p " : "get -p ") + RemotePath.q(i.remotePath!) + " "
-                                                   + RemotePath.q(dir.appendingPathComponent(i.name).path)]) }
+                                                   // složka: cílem je nadřazená složka → existující se sloučí (jinak by vzniklo název/název)
+                                                   + RemotePath.q(i.isDir ? dir.path : dir.appendingPathComponent(i.name).path)]) }
+            let older = RemoteDownload.existing(todo.map { dir.appendingPathComponent($0.name) })
             var errs = await runEach(r.session, op, steps)
             let got = todo.map { dir.appendingPathComponent($0.name) }.filter { FileManager.default.fileExists(atPath: $0.path) }
-            RemoteDownload.quarantine(got, from: r.session.label)
-            if move, errs.isEmpty { errs += await removeRemote(r.session, todo, op) }
+            RemoteDownload.quarantine(got, from: r.session.label, except: older)
+            if move, errs.isEmpty { errs += await removeRemote(r.session, todo, op, verify: dir) }
             finish(op, errs)
         }
     }
@@ -163,7 +165,7 @@ extension Commander {
                 var isDir: ObjCBool = false
                 FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir)
                 return (u.lastPathComponent, [(isDir.boolValue ? "put -r -p " : "put -p ") + RemotePath.q(u.path) + " "
-                                              + RemotePath.q(RemotePath.join(r.path, u.lastPathComponent))])
+                                              + RemotePath.q(isDir.boolValue ? r.path : RemotePath.join(r.path, u.lastPathComponent))])
             }
             var errs = await runEach(r.session, op, steps)
             if move, errs.isEmpty {
@@ -218,25 +220,48 @@ extension Commander {
     }
 
     /// Smaže položky na serveru; složky rekurzivně (sftp ani FTP neumí rm -r) – odkazy se nenásledují.
-    private func removeRemote(_ s: RemoteSession, _ items: [FileItem], _ op: FileOperation) async -> [String] {
+    /// verify (přesun) = smazat jen to, co je opravdu stažené: soubor se stejnou velikostí v místní složce. Odkazy uvnitř složek
+    /// se nestahují, proto zůstanou i na serveru.
+    private func removeRemote(_ s: RemoteSession, _ items: [FileItem], _ op: FileOperation, verify: URL? = nil) async -> [String] {
         var errs: [String] = []
         let base = URL(fileURLWithPath: "/.filetool-remote/del")
-        func remove(_ path: String, isDir: Bool, depth: Int) async {
-            if op.cancel.value { return }
+        /// true = položka je pryč
+        func remove(_ path: String, isDir: Bool, depth: Int) async -> Bool {
+            if op.cancel.value { return false }
             op.current = (path as NSString).lastPathComponent
             if isDir && depth < 64 {
+                var all = true
                 do {
                     for c in try await s.list(path, base: base) {
-                        await remove(c.remotePath ?? RemotePath.join(path, c.name), isDir: c.isDir && !c.isLink, depth: depth + 1)
+                        let p = c.remotePath ?? RemotePath.join(path, c.name)
+                        if let verify, !c.isDir || c.isLink, let why = notDownloaded(c, p, verify) {
+                            errs.append("\(p): \(why) – na serveru zůstává"); all = false; continue
+                        }
+                        if await !remove(p, isDir: c.isDir && !c.isLink, depth: depth + 1) { all = false }
                     }
-                } catch let err { errs.append("\(path): \(err.localizedDescription)"); return }
+                } catch let err { errs.append("\(path): \(err.localizedDescription)"); return false }
+                guard all else { return false }                        // složka není prázdná – nezkoušet ji mazat
             }
             let r = await s.run([(isDir ? "rmdir " : "rm ") + RemotePath.q(path)])
             if !r.ok { errs.append("\(path): \(RemoteSession.cleanErr(r.err))") }
+            return r.ok
+        }
+        /// Důvod, proč soubor nemazat (nil = místní kopie sedí).
+        func notDownloaded(_ c: FileItem, _ path: String, _ dir: URL) -> String? {
+            if c.isLink { return "odkaz se nestahuje" }
+            let top = items.first { i in i.remotePath.map { path == $0 || path.hasPrefix($0 + "/") } ?? false }
+            guard let root = top?.remotePath, let name = top?.name else { return "nejde ověřit stažení" }
+            let local = dir.appendingPathComponent(name).path + String(path.dropFirst(root.count))
+            guard let st = FileOps.info(local), (st.st_mode & S_IFMT) == S_IFREG else { return "nestaženo" }
+            return Int64(st.st_size) == c.size ? nil : "místní kopie má jinou velikost"
         }
         for (n, i) in items.enumerated() {
             guard let p = i.remotePath, !i.isParent, p != "/" else { continue }
-            await remove(p, isDir: i.isDir && !i.isLink, depth: 0)
+            if let verify, !i.isDir, !i.isLink, let why = notDownloaded(i, p, verify) {
+                errs.append("\(p): \(why) – na serveru zůstává")
+            } else {
+                _ = await remove(p, isDir: i.isDir && !i.isLink, depth: 0)
+            }
             op.progress.value = (Int64(n + 1), i.name)
         }
         return errs
@@ -244,13 +269,23 @@ extension Commander {
 }
 
 enum RemoteDownload {
+    /// Všechny cesty, které v cíli existovaly už před stažením (karanténa se jich netýká).
+    static func existing(_ roots: [URL]) -> Set<String> {
+        var s = Set<String>()
+        for r in roots where FileOps.info(r.path) != nil {
+            s.insert(r.path)
+            if let e = FileManager.default.enumerator(atPath: r.path) { for case let x as String in e { s.insert(r.path + "/" + x) } }
+        }
+        return s
+    }
+
     /// Soubory ze serveru dostanou karanténu (Gatekeeper je před spuštěním zkontroluje).
-    static func quarantine(_ urls: [URL], from source: String) {
+    static func quarantine(_ urls: [URL], from source: String, except older: Set<String> = []) {
         let value = String(format: "0083;%08x;FileTool;", Int(Date().timeIntervalSince1970))
         for root in urls {
             var paths = [root.path]
             if let e = FileManager.default.enumerator(atPath: root.path) { for case let r as String in e { paths.append(root.path + "/" + r) } }
-            for p in paths { _ = setxattr(p, "com.apple.quarantine", value, value.utf8.count, 0, XATTR_NOFOLLOW) }
+            for p in paths where !older.contains(p) { _ = setxattr(p, "com.apple.quarantine", value, value.utf8.count, 0, XATTR_NOFOLLOW) }
         }
     }
 }

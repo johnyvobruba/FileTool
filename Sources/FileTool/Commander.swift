@@ -186,7 +186,7 @@ final class Commander: ObservableObject {
 
     /// Enter na souboru v archivu: rozbalit do dočasné složky a otevřít výchozí aplikací.
     func openFromArchive(_ t: PanelTab, _ items: [FileItem]) {
-        extractToTemp(t, items) { urls in for u in urls { NSWorkspace.shared.open(u) } }
+        extractToTemp(t, items) { urls in for u in urls { SafeOpen.open(u) } }
     }
 
     /// Rozbalí položky archivu do dočasné složky (pro náhled a otevření), karanténa se dědí z archivu.
@@ -199,15 +199,17 @@ final class Commander: ObservableObject {
         op.total = a.index.totalSize(of: paths)
         start(op)
         Task {
-            let errs = await extractEntries(a.file, encrypted: a.index.encrypted, paths: paths, strip: a.inner, to: dir, op: op)
-            ArchiveIO.inheritQuarantine(from: a.file, to: dir)
+            let errs = await extractEntries(a.file, encrypted: a.index.encrypted, paths: paths, strip: a.inner, to: dir, overwrite: true, op: op)
             finish(op, errs, refresh: false)
             then(items.map { dir.appendingPathComponent($0.name) }.filter { FileManager.default.fileExists(atPath: $0.path) })
         }
     }
 
     /// Rozbalení s heslem: při šifrování (nebo chybě hesla) se zeptá, max. 3 pokusy.
-    func extractEntries(_ file: URL, encrypted: Bool, paths: [String]?, strip: String, to dest: URL, op: FileOperation) async -> [String] {
+    func extractEntries(_ file: URL, encrypted: Bool, paths: [String]?, strip: String, to dest: URL, overwrite: Bool, op: FileOperation) async -> [String] {
+        // karanténa staženého archivu přejde na vše, co rozbalení vytvořilo (a jen na to) – i po chybě nebo zrušení
+        let created = Box<[String]>([])
+        defer { ArchiveIO.inheritQuarantine(from: file, created: created.value) }
         var pass = ArchivePasswords.get(file)
         if encrypted, pass == nil {
             pass = ArchivePasswords.ask(file)
@@ -217,7 +219,8 @@ final class Commander: ObservableObject {
         for attempt in 0..<3 {
             let p = pass
             let r: Result<[String], Error> = await Task.detached(priority: .userInitiated) {
-                Result { try ArchiveIO.extract(file, paths: paths, stripPrefix: strip, to: dest, passphrase: p, cancel: cancel, progress: progress) }
+                Result { try ArchiveIO.extract(file, paths: paths, stripPrefix: strip, to: dest, passphrase: p, overwrite: overwrite,
+                                                     created: created, cancel: cancel, progress: progress) }
             }.value
             switch r {
             case .success(let skipped): return skipped.map { "Přeskočeno: " + $0 }
@@ -236,9 +239,14 @@ final class Commander: ObservableObject {
         guard tab.archive == nil, tab.remote == nil else { alert("Balení", "Zabalit jde z běžné (místní) složky."); return }
         let items = tab.selection
         guard !items.isEmpty else { NSSound.beep(); return }
-        let defName = items.count == 1 ? items[0].baseName : tab.dir.lastPathComponent
+        // výsledky hledání: soubory leží v různých složkách – zabalit jde jen položky z jedné (jinak by se vzaly cizí soubory stejného názvu)
+        let dir = items[0].url.deletingLastPathComponent()
+        guard items.allSatisfy({ $0.url.deletingLastPathComponent().path == dir.path }) else {
+            alert("Balení", "Označené soubory jsou z různých složek. Označ soubory jen z jedné složky, nebo je nejdřív zkopíruj na jedno místo."); return
+        }
+        let defName = items.count == 1 ? items[0].baseName : dir.lastPathComponent
         // výchozí cíl: druhý panel, je-li místní; jinak stejná složka
-        let defDest = (other.tab.archive == nil && other.tab.remote == nil) ? other.tab.dir : tab.dir
+        let defDest = (other.tab.archive == nil && other.tab.remote == nil) ? other.tab.dir : dir
         let dlg = PackDialog()
         guard let picked = dlg.run(title: "Zabalit \(items.count == 1 ? "„\(items[0].name)“" : "\(items.count) položek")",
                                    defName: defName, defDest: defDest) else { return }
@@ -246,18 +254,18 @@ final class Commander: ObservableObject {
         let existing = ArchiveIO.parts(of: out)
         if !existing.isEmpty {
             let c = NSAlert(); c.messageText = "„\(out.lastPathComponent)“ už existuje"
-            c.informativeText = existing.count > 1 ? "Přepíše se i \(existing.count - 1) dalších částí." : ""
+            c.informativeText = "Po úspěšném zabalení se nahradí (původní půjde do Koše):\n" + existing.prefix(12).map(\.lastPathComponent).joined(separator: "\n")
+                + (existing.count > 12 ? "\n…" : "")
             c.addButton(withTitle: "Přepsat"); c.addButton(withTitle: "Zrušit")
             guard c.runModal() == .alertFirstButtonReturn else { return }
-            for u in existing { try? FileManager.default.removeItem(at: u) }
         }
         let op = FileOperation(kind: .copy, title: "Balení do \(out.lastPathComponent)")
         start(op)
-        let dir = tab.dir, names = items.map(\.name), cancel = op.cancel
+        let names = items.map(\.url.lastPathComponent), cancel = op.cancel
         Task.detached(priority: .userInitiated) {
             var errs: [String] = []
             do {
-                try ArchiveIO.pack(out, from: dir, names: names, o: o, cancel: cancel)
+                try ArchiveIO.packSafely(out, from: dir, names: names, o: o, replacing: existing, cancel: cancel)
                 if o.trashSources {
                     for n in names {
                         do { try FileManager.default.trashItem(at: dir.appendingPathComponent(n), resultingItemURL: nil) }
@@ -276,12 +284,14 @@ final class Commander: ObservableObject {
         if let a = tab.archive {
             let items = tab.marked.isEmpty ? nil : tab.selection.compactMap(\.archiveInner)
             guard confirm("Rozbalit \(items == nil ? "celý obsah" : "\(items!.count) položek") z „\(a.file.lastPathComponent)“ do \(dest.path)?") else { return }
+            let top = items == nil ? a.index.list(a.inner).map(\.name) : tab.selection.map(\.name)
+            guard let overwrite = askOverwrite(top.filter { FileManager.default.fileExists(atPath: dest.appendingPathComponent($0).path) }) else { return }
             let op = FileOperation(kind: .copy, title: "Rozbalování \(a.file.lastPathComponent)")
             op.total = a.index.totalSize(of: items ?? [a.inner].filter { !$0.isEmpty })
             start(op)
             Task {
                 let errs = await extractEntries(a.file, encrypted: a.index.encrypted,
-                                                paths: items ?? (a.inner.isEmpty ? nil : [a.inner]), strip: a.inner, to: dest, op: op)
+                                                paths: items ?? (a.inner.isEmpty ? nil : [a.inner]), strip: a.inner, to: dest, overwrite: overwrite, op: op)
                 finish(op, errs)
             }
             return
@@ -292,10 +302,15 @@ final class Commander: ObservableObject {
         a.messageText = "Rozbalit \(archives.count == 1 ? "„\(archives[0].name)“" : "\(archives.count) archivů") do \(dest.path)?"
         let sub = NSButton(checkboxWithTitle: "Každý archiv do vlastní složky", target: nil, action: nil)
         sub.state = .on
-        a.accessoryView = sub
+        let over = NSButton(checkboxWithTitle: "Přepsat existující soubory (jinak se přeskočí)", target: nil, action: nil)
+        over.state = .off
+        let box = NSStackView(views: [sub, over])
+        box.orientation = .vertical; box.alignment = .leading; box.spacing = 6
+        box.frame = NSRect(x: 0, y: 0, width: 340, height: 44)
+        a.accessoryView = box
         a.addButton(withTitle: "Rozbalit"); a.addButton(withTitle: "Zrušit")
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        let ownFolder = sub.state == .on
+        let ownFolder = sub.state == .on, overwrite = over.state == .on
         let op = FileOperation(kind: .copy, title: "Rozbalování \(archives.count) archivů")
         op.total = archives.reduce(Int64(0)) { $0 + max(0, $1.size) }
         start(op)
@@ -311,10 +326,24 @@ final class Commander: ObservableObject {
                     target = dest.appendingPathComponent(base, isDirectory: true)
                     try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
                 }
-                errs += await extractEntries(ar.url, encrypted: false, paths: nil, strip: "", to: target, op: op).map { "\(ar.name): \($0)" }
-                ArchiveIO.inheritQuarantine(from: ar.url, to: target)
+                errs += await extractEntries(ar.url, encrypted: false, paths: nil, strip: "", to: target, overwrite: overwrite, op: op).map { "\(ar.name): \($0)" }
             }
             finish(op, errs)
+        }
+    }
+
+    /// Existující položky při rozbalení: true = přepsat, false = přeskočit, nil = zrušit. Bez kolizí false (nic nepřepisovat).
+    func askOverwrite(_ names: [String]) -> Bool? {
+        guard !names.isEmpty else { return false }
+        let a = NSAlert()
+        a.messageText = "\(names.count == 1 ? "Položka už" : "\(names.count) položek už") v cíli existuje"
+        a.informativeText = names.prefix(12).joined(separator: "\n") + (names.count > 12 ? "\n…" : "")
+            + "\n\nSložky se sloučí, „Přepsat“ se týká souborů stejného názvu."
+        a.addButton(withTitle: "Přepsat"); a.addButton(withTitle: "Přeskočit existující"); a.addButton(withTitle: "Zrušit")
+        switch a.runModal() {
+        case .alertFirstButtonReturn: return true
+        case .alertSecondButtonReturn: return false
+        default: return nil
         }
     }
 
@@ -341,14 +370,13 @@ final class Commander: ObservableObject {
                                        initial: dst.dir.path, button: move ? "Přesunout" : "Rozbalit") else { return true }
             let dest = URL(fileURLWithPath: (target as NSString).expandingTildeInPath, isDirectory: true)
             let clashes = items.filter { FileManager.default.fileExists(atPath: dest.appendingPathComponent($0.name).path) }
-            if !clashes.isEmpty, !confirm("\(clashes.count) položek už v cíli existuje – přepsat?\n" + clashes.prefix(10).map(\.name).joined(separator: "\n")) { return true }
+            guard let overwrite = askOverwrite(clashes.map(\.name)) else { return true }
             let paths = items.compactMap(\.archiveInner)
             let op = FileOperation(kind: move ? .move : .copy, title: (move ? "Přesun z " : "Rozbalování z ") + a.file.lastPathComponent)
             op.total = a.index.totalSize(of: paths)
             start(op)
             Task {
-                var errs = await extractEntries(a.file, encrypted: a.index.encrypted, paths: paths, strip: a.inner, to: dest, op: op)
-                ArchiveIO.inheritQuarantine(from: a.file, to: dest)
+                var errs = await extractEntries(a.file, encrypted: a.index.encrypted, paths: paths, strip: a.inner, to: dest, overwrite: overwrite, op: op)
                 if move && errs.isEmpty {                          // ze ZIP odebrat až po úspěšném rozbalení
                     let dirs = Set(items.filter(\.isDir).compactMap(\.archiveInner))
                     let file = a.file
@@ -412,7 +440,7 @@ final class Commander: ObservableObject {
             alert("Cílová složka neexistuje", dir.path); return
         }
         let clashes = items.filter { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0.name).path) }
-        var policy = FileOps.Conflict.overwrite
+        var policy = FileOps.Conflict.fail            // bez potvrzení nic nepřepsat
         if !clashes.isEmpty {
             let a = NSAlert()
             a.messageText = "\(clashes.count == 1 ? "Položka už" : "\(clashes.count) položek už") v cíli existuje"
@@ -454,7 +482,7 @@ final class Commander: ObservableObject {
 
     func dropTransfer(_ srcs: [URL], to dir: URL, move: Bool) {
         let clashes = srcs.filter { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0.lastPathComponent).path) }
-        var policy = FileOps.Conflict.overwrite
+        var policy = FileOps.Conflict.fail            // bez potvrzení nic nepřepsat
         if !clashes.isEmpty {
             let a = NSAlert()
             a.messageText = "\(clashes.count) položek už v cíli existuje"
@@ -540,7 +568,13 @@ final class Commander: ObservableObject {
         guard let n = askText("Přejmenovat", info: i.name, initial: i.name, button: "Přejmenovat", selectBase: !i.isDir),
               !n.isEmpty, n != i.name, !n.contains("/") else { return }
         let dst = i.url.deletingLastPathComponent().appendingPathComponent(n)
-        if FileManager.default.fileExists(atPath: dst.path) { alert("„\(n)“ už existuje", ""); return }
+        if let d = FileOps.info(dst.path) {
+            // změna jen velikosti písmen: na disku je to tentýž soubor → přejmenovat
+            guard let s = FileOps.info(i.url.path), FileOps.sameItem(s, d), n.lowercased() == i.name.lowercased() else { alert("„\(n)“ už existuje", ""); return }
+            let e = FileOps.place(i.url.path, dst.path, replace: true)
+            if e == 0 { tab.load(select: n) } else { alert("Nelze přejmenovat", FileOps.message(e)) }
+            return
+        }
         do { try FileManager.default.moveItem(at: i.url, to: dst); tab.load(select: n) }
         catch { alert("Nelze přejmenovat", error.localizedDescription) }
     }
@@ -599,6 +633,9 @@ final class Commander: ObservableObject {
         }
     }
 
+    /// Aplikace se ukončuje – chyby zrušených operací už nehlásit oknem.
+    var quitting = false
+
     func finish(_ op: FileOperation, _ errs: [String], refresh: Bool = true) {
         op.pull()
         op.errors = errs
@@ -607,7 +644,7 @@ final class Commander: ObservableObject {
         if refresh { left.tab.refresh(); right.tab.refresh() }
         SidebarModel.shared.reloadVolumes()                       // volné místo po kopírování / mazání
         SidebarModel.shared.refreshTrash()
-        if !errs.isEmpty {
+        if !errs.isEmpty, !quitting {
             alert("\(op.title) – \(errs.count) \(errs.count == 1 ? "chyba" : "chyb")", errs.prefix(15).joined(separator: "\n"))
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + (errs.isEmpty ? 1.5 : 0.1)) { [weak self] in

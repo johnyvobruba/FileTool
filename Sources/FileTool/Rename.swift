@@ -180,8 +180,8 @@ final class RenameModel: ObservableObject {
                 if fm.fileExists(atPath: target.path) { throw NSError(domain: "FileTool", code: 1, userInfo: [NSLocalizedDescriptionKey: "cíl už existuje"]) }
                 try fm.moveItem(at: t, to: target); done.append((r.url, target))
             } catch let err {
-                try? fm.moveItem(at: t, to: r.url)                     // vrátit původní název
-                errors.append("\(r.old) → \(r.newName): \(err.localizedDescription)")
+                let back = FileOps.place(t.path, r.url.path, replace: false)     // vrátit původní název
+                errors.append("\(r.old) → \(r.newName): \(err.localizedDescription)" + (back == 0 ? "" : " – soubor zůstal jako \(t.lastPathComponent)"))
             }
         }
         lastUndo = done
@@ -197,11 +197,22 @@ final class RenameModel: ObservableObject {
     func undo() {
         let fm = FileManager.default
         var errors: [String] = []
-        for (from, to) in lastUndo.reversed() {
-            do { try fm.moveItem(at: to, to: from) } catch let err { errors.append("\(to.lastPathComponent): \(err.localizedDescription)") }
+        // dva kroky jako při přejmenování – jinak by nešlo vrátit prohozené nebo posunuté názvy
+        var temp: [(tmp: URL, from: URL, to: URL)] = []
+        for (from, to) in lastUndo {
+            let t = to.deletingLastPathComponent().appendingPathComponent(".ft-rename-\(UUID().uuidString.prefix(8))")
+            do { try fm.moveItem(at: to, to: t); temp.append((t, from, to)) }
+            catch let err { errors.append("\(to.lastPathComponent): \(err.localizedDescription)") }
+        }
+        var restored = Set<URL>()
+        for x in temp {
+            let e = FileOps.place(x.tmp.path, x.from.path, replace: false)
+            if e == 0 { restored.insert(x.to); continue }
+            let back = FileOps.place(x.tmp.path, x.to.path, replace: false)
+            errors.append("\(x.to.lastPathComponent): \(FileOps.message(e))" + (back == 0 ? "" : " – soubor zůstal jako \(x.tmp.lastPathComponent)"))
         }
         rows = rows.map { r in
-            if let d = lastUndo.first(where: { $0.to == r.url }) { return RenameRow(url: d.from, modified: r.modified) }
+            if let d = lastUndo.first(where: { $0.to == r.url }), restored.contains(d.to) { return RenameRow(url: d.from, modified: r.modified) }
             return r
         }
         lastUndo = []

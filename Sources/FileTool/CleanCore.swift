@@ -84,7 +84,9 @@ enum CleanFS {
         while true {
             let want = limit.map { min(1 << 20, $0 - read) } ?? (1 << 20)
             if want <= 0 { break }
-            guard let d = try? h.read(upToCount: want), !d.isEmpty else { break }
+            let d: Data?
+            do { d = try h.read(upToCount: want) } catch { return nil }     // chyba čtení ≠ konec souboru (otisk části by lhal)
+            guard let d, !d.isEmpty else { break }
             hasher.update(data: d); read += d.count
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()

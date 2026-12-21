@@ -10,9 +10,9 @@ import Darwin
 enum RemotePath {
     static let ssh = "/usr/bin/ssh"
 
-    /// Cesta v uvozovkách pro dávku sftp. Řídicí znaky (konec řádku) se odmítnou – jinak by vznikl další příkaz dávky.
+    /// Cesta v uvozovkách pro dávku sftp. Konec řádku se vynechá – jinak by vznikl další příkaz dávky.
     static func q(_ s: String) -> String {
-        let clean = String(s.unicodeScalars.filter { $0.value >= 32 && $0.value != 127 }.map(Character.init))
+        let clean = String(s.unicodeScalars.filter { $0 != "\n" && $0 != "\r" && $0 != "\0" }.map(Character.init))
         return "\"" + clean.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
@@ -45,7 +45,11 @@ enum RemotePath {
             guard name != ".", name != "..", !name.contains("/") else { continue }
             let ds = g(5).replacingOccurrences(of: "  ", with: " ")
             var date: Date?
-            if ds.contains(":") { df.dateFormat = "MMM d HH:mm yyyy"; date = df.date(from: ds + " \(year)") }
+            if ds.contains(":") {
+                // výpis bez roku = posledních 6 měsíců: datum v budoucnosti patří do loňska (prosincové soubory v lednu)
+                df.dateFormat = "MMM d HH:mm yyyy"; date = df.date(from: ds + " \(year)")
+                if let x = date, x > Date().addingTimeInterval(86_400) { date = df.date(from: ds + " \(year - 1)") }
+            }
             else { df.dateFormat = "MMM d yyyy"; date = df.date(from: ds) }
             let path = join(dir, name)
             res.append(FileItem(url: URL(fileURLWithPath: base.path + path), name: name, isDir: perms.hasPrefix("d"),
@@ -94,9 +98,40 @@ final class RemoteStore: ObservableObject {
     static let shared = RemoteStore()
     @Published var configs: [RemoteConfig] = [] { didSet { save() } }
     private init() {
-        if let d = UserDefaults.standard.data(forKey: "remotes"), let c = try? JSONDecoder().decode([RemoteConfig].self, from: d) { configs = c }
+        let ud = UserDefaults.standard, fm = FileManager.default
+        if let d = try? Data(contentsOf: Self.file) {
+            if let c = try? JSONDecoder().decode([RemoteConfig].self, from: d) { configs = c }
+            else {
+                // nečitelný soubor nepřepsat: odložit stranou
+                let df = DateFormatter(); df.dateFormat = "yyyyMMdd-HHmmss"
+                let bad = Self.file.deletingLastPathComponent().appendingPathComponent("servers.poskozeny-\(df.string(from: Date())).json")
+                writable = (try? fm.moveItem(at: Self.file, to: bad)) != nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    MainActor.assumeIsolated { Commander.shared.alert("Seznam serverů nejde přečíst", "Původní soubor zůstal uložený:\n\(bad.path)") }
+                }
+            }
+        } else if !fm.fileExists(atPath: Self.file.path), let d = ud.data(forKey: "remotes"),
+                  let c = try? JSONDecoder().decode([RemoteConfig].self, from: d) {
+            configs = c                                       // převod ze staršího uložení v UserDefaults
+            save()
+            if let back = try? Data(contentsOf: Self.file), (try? JSONDecoder().decode([RemoteConfig].self, from: back)) == c { ud.removeObject(forKey: "remotes") }
+        } else if fm.fileExists(atPath: Self.file.path) { writable = false }   // existuje, ale nejde číst (práva)
     }
-    private func save() { if let d = try? JSONEncoder().encode(configs) { UserDefaults.standard.set(d, forKey: "remotes") } }
+
+    /// ~/Library/Application Support/FileTool/servers.json (složka 0700, soubor 0600). Hesla tu nejsou – ta jsou v Klíčence.
+    static var file: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("FileTool/servers.json")
+    }
+    private var writable = true
+    private func save() {
+        guard writable, let d = try? JSONEncoder().encode(configs) else { return }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try d.write(to: Self.file, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.file.path)
+        } catch { NSLog("FileTool: seznam serverů nejde uložit: \(error)") }
+    }
 
     func upsert(_ c: RemoteConfig) {
         if let i = configs.firstIndex(where: { $0.id == c.id }) { configs[i] = c } else { configs.append(c) }
@@ -137,6 +172,13 @@ final class RemoteSession {
     private var masterErr = Box("")
     private var ftpPassword: String?
     private(set) var home = "/"
+    /// Všechna běžící přihlášená spojení (i právě navazovaná) – při ukončení aplikace se musí zavřít.
+    private static var masters: [Process] = []
+
+    static func closeAll() {
+        for p in masters where p.isRunning { p.terminate() }
+        masters = []
+    }
 
     init(config: RemoteConfig) { self.config = config }
 
@@ -193,6 +235,11 @@ final class RemoteSession {
         }
         try p.run()
         master = p
+        Self.masters.removeAll { !$0.isRunning }
+        Self.masters.append(p)
+        let mark = AskPass.markURL(p.processIdentifier)
+        try? FileManager.default.removeItem(at: mark)              // zbytek po starém procesu se stejným číslem
+        defer { try? FileManager.default.removeItem(at: mark) }
         let cp = controlPath, dest = config.dest
         for _ in 0..<240 {                                       // až 2 minuty (heslo, OTP, potvrzení klíče)
             if !p.isRunning {
