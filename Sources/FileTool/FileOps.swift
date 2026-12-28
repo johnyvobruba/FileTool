@@ -206,16 +206,18 @@ enum FileOps {
 
     /// Smazání: do Koše, nebo trvale.
     static func delete(_ urls: [URL], trash: Bool, cancel: Box<Bool>, progress: Box<(done: Int64, current: String)>) -> [String] {
-        var errors: [String] = []
+        var errors: [String] = [], gone: [URL] = []
         for (i, u) in urls.enumerated() {
             if cancel.value { errors.append("Zrušeno uživatelem."); break }
             progress.value = (Int64(i), u.lastPathComponent)
             do {
                 if trash { try FileManager.default.trashItem(at: u, resultingItemURL: nil) }
                 else { try FileManager.default.removeItem(at: u) }
+                gone.append(u)
             } catch { errors.append("\(u.lastPathComponent): \(error.localizedDescription)") }
         }
         progress.value = (Int64(urls.count), "")
+        CleanFS.postRemoved(gone)
         return errors
     }
 }

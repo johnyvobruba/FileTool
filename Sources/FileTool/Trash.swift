@@ -20,10 +20,11 @@ enum UserTrash {
     /// Vysypání: s přístupem smaže položky přímo, jinak požádá Finder (macOS se zeptá na povolení ovládat Finder).
     nonisolated static func empty(cancel: Box<Bool>, progress: Box<(done: Int64, current: String)>) -> [String] {
         if let list = items() {
-            var errs: [String] = []
+            var errs: [String] = [], gone: [URL] = []
+            defer { CleanFS.postRemoved(gone) }
             for u in list {
                 if cancel.value { break }
-                do { try FileManager.default.removeItem(at: u) }
+                do { try FileManager.default.removeItem(at: u); gone.append(u) }
                 catch let err { errs.append("\(u.lastPathComponent): \(err.localizedDescription)") }
                 progress.value = (progress.value.done + 1, u.lastPathComponent)
             }

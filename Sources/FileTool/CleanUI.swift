@@ -57,6 +57,11 @@ final class CleanHub: ObservableObject {
 
     init() { C.module = .smart }
 
+    /// Smazané položky zmizí ze všech modulů, ne jen z toho, kde se mazalo.
+    func prune(_ gone: Set<String>) {
+        junk.prune(gone); large.prune(gone); old.prune(gone); uninstall.prune(gone); lens.prune(gone); dupes.prune(gone)
+    }
+
     func smartScan() {
         junk.scan()
         large.minSizeMB = 500
@@ -74,6 +79,7 @@ enum CleanupWindow {
     private static var hub: CleanHub?
 
     nonisolated(unsafe) private static var themeObserver: NSObjectProtocol?
+    nonisolated(unsafe) private static var removedObserver: NSObjectProtocol?
 
     private static func build(_ w: NSWindow, _ h: CleanHub) {
         let dark = ThemeStore.ui.isDark && !ThemeStore.ui.mixedContent      // Neon Orchid: světlá plocha
@@ -96,11 +102,16 @@ enum CleanupWindow {
         themeObserver = NotificationCenter.default.addObserver(forName: ThemeStore.changed, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { if let w = window, let h = hub { build(w, h) } }
         }
+        removedObserver = NotificationCenter.default.addObserver(forName: CleanFS.removed, object: nil, queue: .main) { n in
+            let gone = Set(n.userInfo?["paths"] as? [String] ?? [])
+            MainActor.assumeIsolated { hub?.prune(gone) }
+        }
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
             MainActor.assumeIsolated {
                 hub?.junk.stop(); hub?.large.stop(); hub?.old.stop(); hub?.dupes.stop()
                 window = nil; hub = nil
                 if let o = themeObserver { NotificationCenter.default.removeObserver(o); themeObserver = nil }
+                if let o = removedObserver { NotificationCenter.default.removeObserver(o); removedObserver = nil }
             }
         }
         window = w; hub = h
@@ -243,14 +254,14 @@ struct ScanBar: View {
     let status: String
     let scan: () -> Void
     var stop: (() -> Void)? = nil
-    var scanTitle = "Prohledat"
+    var scanned = false                 // už jednou prohledáno → „Prohledat znovu“
     var body: some View {
         HStack(spacing: 10) {
             if running {
                 if let stop { Button("Zastavit", action: stop).buttonStyle(GlassButton()) }
                 ProgressView().controlSize(.small)
             } else {
-                Button(scanTitle, action: scan).buttonStyle(GlassButton(prominent: true)).keyboardShortcut(.defaultAction)
+                Button(scanned ? "Prohledat znovu" : "Prohledat", action: scan).buttonStyle(GlassButton(prominent: true)).keyboardShortcut(.defaultAction)
             }
             Text(status).font(SK.helpFont).foregroundStyle(C.text2).lineLimit(1)
             Spacer()
@@ -386,7 +397,7 @@ struct JunkView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ScanBar(running: m.running, status: m.status, scan: { m.scan() }, stop: { m.stop() })
+            ScanBar(running: m.running, status: m.status, scan: { m.scan() }, stop: { m.stop() }, scanned: m.scanned)
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(m.categories) { cat in category(cat) }
@@ -468,7 +479,7 @@ struct LargeOldView: View {
                              : [(10, "10 MB"), (50, "50 MB"), (100, "100 MB"), (500, "500 MB"), (1024, "1 GB")], width: 100)
                 Toggle("Včetně ~/Library", isOn: $m.includeLibrary).toggleStyle(.checkbox).fixedSize()
             }
-            ScanBar(running: m.running, status: m.status, scan: { m.scan() }, stop: { m.stop() })
+            ScanBar(running: m.running, status: m.status, scan: { m.scan() }, stop: { m.stop() }, scanned: m.scanned)
             HStack(spacing: 12) {
                 Text("Typ").font(SK.helpFont).foregroundStyle(C.text2)
                 SKMenuPicker(selection: $m.kind, options: FileKind.allCases.map { ($0, $0.title) }, width: 150)
@@ -536,10 +547,13 @@ struct UninstallView: View {
                 Spacer()
                 if m.running { ProgressView().controlSize(.small) }
                 Text(m.status).font(SK.helpFont).foregroundStyle(C.text2).lineLimit(1)
+                if !m.showOrphans { Button("Prohledat znovu") { m.scan() }.buttonStyle(GlassButton()).disabled(m.running) }
             }
             if m.showOrphans { orphans } else { appsPane }
         }
         .onAppear { if !m.scanned && !m.running { m.scan() } }
+        // Chytrá kontrola právě hledala zbytky → seznam aplikací načíst, až doběhne (dřív zůstal prázdný)
+        .onChange(of: m.running) { r in if !r && !m.scanned { m.scan() } }
     }
 
     private var appsPane: some View {
@@ -734,7 +748,8 @@ struct SpaceLensView: View {
                         }
                     }
                     .fixedSize()
-                    Button { m.load(force: true) } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(GlassButton()).tip("Přepočítat")
+                    Button { m.load(force: true) } label: { Label("Znovu", systemImage: "arrow.clockwise") }.buttonStyle(GlassButton()).disabled(m.running)
+                        .tip("Prohledat znovu a přepočítat velikosti")
                 }
                 GeometryReader { g in
                     let shown = Array(m.nodes.filter { $0.size > 0 }.prefix(24))
@@ -757,7 +772,7 @@ struct SpaceLensView: View {
                 }
             }
         }
-        .onAppear { if m.nodes.isEmpty && !m.running { m.load() } }
+        .onAppear { if (m.nodes.isEmpty || m.stale) && !m.running { m.load() } }
     }
 
     private func bubble(_ n: LensNode, _ c: CGPoint, _ r: CGFloat) -> some View {
@@ -824,7 +839,7 @@ struct DuplicatesView: View {
                 Text("Od velikosti").font(SK.helpFont).foregroundStyle(C.text2)
                 SKMenuPicker(selection: $m.minSizeMB, options: [(0, "100 kB"), (1, "1 MB"), (10, "10 MB"), (100, "100 MB")], width: 100)
             }
-            ScanBar(running: m.running, status: m.status, scan: { m.scan() }, stop: { m.stop() })
+            ScanBar(running: m.running, status: m.status, scan: { m.scan() }, stop: { m.stop() }, scanned: m.scanned)
             HStack {
                 Button("Ponechat nejnovější") { m.autoSelect(keepNewest: true) }.buttonStyle(GlassButton()).disabled(m.groups.isEmpty)
                 Button("Ponechat nejstarší") { m.autoSelect(keepNewest: false) }.buttonStyle(GlassButton()).disabled(m.groups.isEmpty)

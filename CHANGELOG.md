@@ -3,6 +3,12 @@
 Dvoupanelový správce souborů pro macOS ve stylu Total Commanderu, vzhledem i barevnými profily jako SSHTool.
 Sekce `## x.y.z` se automaticky použije jako poznámky k vydání na GitHubu.
 
+## 1.2.1
+
+- **Úklid – Prohledat znovu ve všech částech:** tlačítko přibylo v Odinstalaci aplikací a na přehledu Výkonu, v Mapě disku je popsané. V ostatních částech se po prvním hledání jmenuje „Prohledat znovu“.
+- Smazané položky (z kterékoli části Úklidu i přes F8 v panelu) zmizí ze všech seznamů Úklidu hned. Mapa disku přepočítá velikosti.
+- Oprava: seznam aplikací v Odinstalaci zůstal prázdný, když se otevřel během Chytré kontroly.
+
 ## 1.2.0
 
 **Důležitá oprava – ztráta dat při kopírování a přesunu**

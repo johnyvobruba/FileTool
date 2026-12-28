@@ -288,6 +288,12 @@ final class PerformanceModel: ObservableObject {
         }
     }
 
+    /// „Prohledat znovu“: služby a (když už byly načtené) i položky při přihlášení.
+    func rescan() {
+        scan()
+        if !loginItems.isEmpty || loginError != nil { loadLoginItems() }
+    }
+
     /// Položky při přihlášení přes System Events (macOS se jednou zeptá na povolení automatizace).
     func loadLoginItems() {
         loginError = nil
@@ -415,7 +421,10 @@ struct PerformanceView: View {
             VStack(spacing: 8) {
                 Text(m.running ? "Načítám služby…" : "Uplatni doporučení, nebo projdi služby ručně.")
                     .font(.system(size: 22, weight: .semibold)).foregroundStyle(C.text).multilineTextAlignment(.center)
-                Button("Zobrazit všechny služby") { m.filter = .all; m.view = .items }.buttonStyle(GlassButton())
+                HStack(spacing: 10) {
+                    Button("Zobrazit všechny služby") { m.filter = .all; m.view = .items }.buttonStyle(GlassButton())
+                    Button("Prohledat znovu") { m.rescan() }.buttonStyle(GlassButton()).disabled(m.running)
+                }
             }
             .padding(.top, 10)
             HStack(alignment: .top, spacing: 16) {
@@ -494,7 +503,7 @@ struct PerformanceView: View {
                     .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 560)
                 Spacer()
                 if m.running { ProgressView().controlSize(.small) }
-                Button { m.scan() } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(GlassButton())
+                Button { m.rescan() } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(GlassButton()).disabled(m.running).tip("Prohledat znovu")
             }
             HStack(alignment: .top, spacing: 14) {
                 List(m.shown, selection: $m.selected) { i in

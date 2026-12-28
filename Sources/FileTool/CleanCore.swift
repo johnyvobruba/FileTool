@@ -56,7 +56,25 @@ enum CleanFS {
                 freed += size; done.append(u)
             } catch let err { errs.append("\(u.lastPathComponent): \(err.localizedDescription)") }
         }
+        postRemoved(done)
         return (freed, done, errs)
+    }
+
+    /// Oznámí smazané / do Koše přesunuté položky – otevřený Úklid je vyřadí ze všech seznamů.
+    static let removed = Notification.Name("FileToolItemsRemoved")
+    static func postRemoved(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        NotificationCenter.default.post(name: removed, object: nil, userInfo: ["paths": urls.map(\.path)])
+    }
+
+    /// Je položka (nebo některá její nadřazená složka) mezi smazanými?
+    static func isGone(_ u: URL, _ gone: Set<String>) -> Bool {
+        var p = u.path
+        while p.count > 1 {
+            if gone.contains(p) { return true }
+            p = (p as NSString).deletingLastPathComponent
+        }
+        return false
     }
 
     /// Plný přístup k disku: bez něj macOS nedovolí číst Koš, Mail a další složky.
@@ -207,6 +225,13 @@ final class JunkModel: ObservableObject {
     }
 
     func stop() { cancel.value = true; running = false }
+
+    /// Vyřadí položky smazané v jiné části Úklidu nebo v panelu.
+    func prune(_ gone: Set<String>) {
+        for i in categories.indices { categories[i].items.removeAll { CleanFS.isGone($0.url, gone) } }
+        categories.removeAll { $0.items.isEmpty }
+        checked = checked.filter { !CleanFS.isGone($0, gone) }
+    }
 
     func toggleCategory(_ cat: JunkCategory) {
         let ids = Set(cat.items.map(\.id))
@@ -393,6 +418,12 @@ final class LargeOldModel: ObservableObject {
     }
 
     func stop() { cancel.value = true; running = false }
+
+    /// Vyřadí položky smazané v jiné části Úklidu nebo v panelu.
+    func prune(_ gone: Set<String>) {
+        files.removeAll { CleanFS.isGone($0.url, gone) }
+        selection = selection.filter { !CleanFS.isGone($0, gone) }
+    }
 
     func trashSelected() {
         let chosen = files.filter { selection.contains($0.id) }

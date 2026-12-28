@@ -48,7 +48,7 @@ final class UninstallModel: ObservableObject {
     var relatedChecked: Int64 { related.filter { checkedRelated.contains($0.id) }.reduce(0) { $0 + $1.size } }
 
     func scan() {
-        running = true; status = "Načítám aplikace…"; apps = []
+        running = true; status = "Načítám aplikace…"; apps = []; selected = nil
         Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             var list: [AppEntry] = []
@@ -70,6 +70,16 @@ final class UninstallModel: ObservableObject {
             }
             await MainActor.run { self.running = false; self.scanned = true; self.status = "\(first.count) aplikací" }
         }
+    }
+
+    /// Vyřadí položky smazané v jiné části Úklidu nebo v panelu.
+    func prune(_ gone: Set<String>) {
+        if let s = selected, CleanFS.isGone(s, gone) { selected = nil }
+        apps.removeAll { CleanFS.isGone($0.url, gone) }
+        related.removeAll { CleanFS.isGone($0.url, gone) }
+        orphans.removeAll { CleanFS.isGone($0.url, gone) }
+        checkedRelated = checkedRelated.filter { !CleanFS.isGone($0, gone) }
+        checkedOrphans = checkedOrphans.filter { !CleanFS.isGone($0, gone) }
     }
 
     /// Soubory patřící aplikaci: složky / soubory pojmenované podle bundle ID nebo (u části složek) podle názvu.
@@ -253,7 +263,22 @@ final class SpaceLensModel: ObservableObject {
     func setRoot(_ u: URL) { path = [u]; cache = [:]; load() }
     func up() { if path.count > 1 { path.removeLast(); load() } }
 
+    /// Něco se smazalo hlouběji v zobrazené složce – velikosti už neplatí, při dalším zobrazení přepočítat.
+    private(set) var stale = false
+
+    /// Vyřadí položky smazané v jiné části Úklidu nebo v panelu.
+    func prune(_ gone: Set<String>) {
+        cache = [:]                                              // velikosti nadřazených složek se změnily
+        while path.count > 1, CleanFS.isGone(current, gone) { path.removeLast(); stale = true }
+        nodes.removeAll { CleanFS.isGone($0.url, gone) }
+        checked = checked.filter { !CleanFS.isGone($0, gone) }
+        let dir = current.path, prefix = dir == "/" ? "/" : dir + "/"
+        if gone.contains(where: { $0.hasPrefix(prefix) && ($0 as NSString).deletingLastPathComponent != dir }) { stale = true }
+    }
+
     func load(force: Bool = false) {
+        stale = false
+        if force { cache = [:] }
         cancel.value = true
         let c = Box(false); cancel = c
         let dir = current
@@ -437,6 +462,19 @@ final class DuplicatesModel: ObservableObject {
             for f in g.files where f.url != keep?.url { s.insert(f.url) }
         }
         checked = s
+    }
+
+    /// Vyřadí položky smazané v jiné části Úklidu nebo v panelu; skupina s jedinou kopií už není duplicita.
+    func prune(_ gone: Set<String>) {
+        guard groups.contains(where: { $0.files.contains { CleanFS.isGone($0.url, gone) } }) else { return }
+        groups = groups.compactMap { g in
+            let left = g.files.filter { !CleanFS.isGone($0.url, gone) }
+            if left.count == g.files.count { return g }
+            return left.count > 1 ? DupGroup(files: left) : nil
+        }
+        // označené smí zůstat jen soubory, které jsou pořád v seznamu, a v každé skupině aspoň jedna kopie neoznačená
+        checked = checked.intersection(Set(groups.flatMap(\.files).map(\.id)))
+        for g in groups where g.files.allSatisfy({ checked.contains($0.id) }) { checked.remove(g.files[0].id) }
     }
 
     func toggle(_ f: DupFile, in g: DupGroup) {
